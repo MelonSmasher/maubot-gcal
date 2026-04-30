@@ -1,0 +1,33 @@
+# Google OAuth client credentials. Create the OAuth 2.0 Client at:
+#   https://console.cloud.google.com/apis/credentials
+# Application type: Web application. Authorized redirect URI:
+#   {maubot_public_url}/_matrix/maubot/plugin/{instance_id}/oauth/callback
+# Run `!gcal setup` in a DM with the bot after creating the instance to
+# see the exact URI to paste -- it's instance-id-dependent.
+oauth:
+  client_id: ""
+  client_secret: ""
+
+# Default lead time for pre-meeting reminders, in minutes. Each user can
+# override with `!gcal notify <minutes>`.
+default_notify_minutes: 5
+
+# Default IANA timezone for users that haven't set one explicitly. Used
+# for rendering daily summaries and parsing summary delivery times.
+default_timezone: "UTC"
+
+# How often the background loop polls Google Calendar for upcoming
+# events, in seconds. 60s is a reasonable default; lower hits API quota
+# harder, higher means notifications can fire up to this much late.
+polling_interval_seconds: 60
+
+# Optional ACL: list of Matrix user IDs allowed to use !gcal commands.
+# Empty list = anyone in a room with the bot can use it. Strongly
+# recommended to set this to your team -- per-user OAuth tokens are
+# stored in the bot's DB, so unrestricted access widens your blast
+# radius if anyone's bot account gets compromised.
+# Example:
+#   allowed_users:
+#     - "@alice:example.com"
+#     - "@bob:example.com"
+allowed_users: []

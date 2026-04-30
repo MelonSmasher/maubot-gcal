@@ -1,0 +1,25 @@
+maubot: 0.4.0
+id: com.melonsmasher.gcal
+version: 0.1.0
+license: MIT
+# tzdata is vendored into the .mbp by build.sh so we don't need
+# system tzdata in the container. Python's zoneinfo falls back to
+# importing the `tzdata` PyPI package when /usr/share/zoneinfo is
+# missing (Alpine's maubot image). Listed first so it loads into
+# sys.modules before gcal needs it; gcal MUST be last because
+# main_class is looked up in modules[-1].
+modules:
+  - tzdata
+  - gcal
+main_class: GCalPlugin
+database: true
+# `asyncpg` here is misleadingly named -- it means "use the modern
+# mautrix.util.async_db API," which works with BOTH SQLite (via
+# aiosqlite under the hood) and Postgres. Without this, maubot falls
+# back to legacy SQLAlchemy 1.x sync engine, which has a totally
+# different API and doesn't run our UpgradeTable migrations.
+database_type: asyncpg
+config: true
+webapp: true
+extra_files:
+  - base-config.yaml

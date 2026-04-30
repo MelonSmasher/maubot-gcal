@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.mbp
+venv/
+.venv/
+.idea/
+.vscode/
+
+# Vendored deps -- pulled in fresh by build.sh on each build, so they
+# don't live in the repo. Keeps the repo small and avoids stale copies
+# drifting from the version pinned in build.sh.
+/tzdata/
+/tzdata-*.dist-info/
