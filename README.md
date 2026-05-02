@@ -1,11 +1,11 @@
 # maubot-gcal
 
 A [Maubot](https://github.com/maubot/maubot) plugin that brings Google Calendar
-into Matrix: pre-meeting reminders, daily agenda, & RSVP.
+into Matrix: invite cards, pre-meeting reminders, daily agenda, & RSVP.
 
 Each user connects their own Google Calendar via OAuth. The bot DMs them
-reminders before events and (optionally) a daily agenda; users RSVP by
-reacting 👍 / 👎 / 🤔 to the reminder.
+when an invite arrives (once), again right before the event, and (optionally)
+a daily agenda; users RSVP by reacting 👍 / 👎 / 🤔 to any of those cards.
 
 ## Privacy model
 
@@ -16,12 +16,12 @@ bot routes the actual response to your DM and posts a brief
 
 | Command kind                                            | Where the response lands                      |
 | ------------------------------------------------------- | --------------------------------------------- |
-| Schedule listings (`today`, `tomorrow`, `next`, `date`) | DM (with in-room ack if invoked elsewhere)    |
-| `settings` (display)                                    | DM (with in-room ack if invoked elsewhere)    |
-| `connect`                                               | **DM-only** — refuses to run elsewhere        |
-| Reminder cards + daily summary                          | DM (always — the bot initiates them)          |
-| Config writes (`notify`, `summary`, `tz`, `mute`)       | In-place reply (only "OK"-style confirmation) |
-| `setup`, `disconnect`                                   | In-place reply (no calendar data revealed)    |
+| Schedule listings (`today`, `tomorrow`, `next`, `date`)   | DM (with in-room ack if invoked elsewhere)    |
+| `settings` (display)                                      | DM (with in-room ack if invoked elsewhere)    |
+| `connect`                                                 | **DM-only** — refuses to run elsewhere        |
+| Invite cards, reminder cards, daily summary               | DM (always — the bot initiates them)          |
+| Config writes (`notify`, `summary`, `tz`, `time`, `mute`) | In-place reply (only "OK"-style confirmation) |
+| `setup`, `disconnect`                                     | In-place reply (no calendar data revealed)    |
 
 Matrix has no native ephemeral-message primitive, so DM redirection is used.
 
@@ -52,19 +52,40 @@ All commands work in DM with the bot. `!gcal connect` and `!gcal setup`
 - `!gcal summary off` — disable the daily summary
 - `!gcal tz <Area/City>` — set your IANA timezone (`America/New_York`,
   `Europe/London`, etc.)
+- `!gcal time <12|24|default>` — set time-of-day format. `12` shows
+  `1:45 PM`, `24` shows `13:45`, `default` falls back to the instance's
+  `default_time_format`. Applies to invite cards, reminder cards, daily
+  agenda, and schedule listings.
 - `!gcal mute <category>` — toggle muting per category. Categories:
-  `invites`, `updates`, `cancellations`, `allday`, `reminders`
+  `invites`, `updates`, `cancellations`, `allday`, `reminders`. When
+  `invites` is muted you stop getting both the new-invite cards AND
+  reminder cards for events you haven't accepted.
 - `!gcal settings` — show your current settings
 
 ### RSVP
 
-React to a reminder card with:
+React to a reminder card OR an invite-received card with:
 
 - 👍 → mark you as **accepted**
 - 👎 → mark you as **declined**
 - 🤔 → mark you as **tentative**
 
-The bot writes the response back to Google Calendar via API.
+The bot writes the response back to Google Calendar via API. Reactions
+are normalized across platforms — variation selectors (`U+FE0F` from
+macOS/iOS) and skin-tone modifiers don't break matching.
+
+### What you get DM'd, and when
+
+- **Invite card** — fired once per event the moment the bot sees you in
+  `responseStatus = needsAction`. Lets you RSVP from Matrix without
+  opening Calendar.
+- **Reminder card** — fired `notify_minutes` before the event starts.
+- **Daily agenda** — fired at your `summary_time` once per day, listing
+  every event on today's calendar.
+
+All three card types render with proper HTML formatting (Element X /
+Element Web don't auto-render markdown; the plugin sends `formatted_body`
+explicitly).
 
 ## Build
 
@@ -138,9 +159,13 @@ In the Maubot UI:
 
 Stored per user (asyncpg / SQLite, via Maubot's plugin database):
 
-- `accounts` — OAuth refresh token, settings, mute toggles, timezone
-- `notified` — events already reminded, with the Matrix event ID of
-  the reminder card (so reactions on it can drive RSVP)
+- `accounts` — OAuth refresh token, settings (notify lead time,
+  summary time, timezone, **time format preference**, mute toggles),
+  cached DM room ID
+- `notified` — reminder cards already sent, with the Matrix event ID of
+  the card (so reactions on it can drive RSVP)
+- `notified_invites` — invite cards already sent, separate table so
+  invite + reminder for the same event don't dedup against each other
 - `pending_oauth` — short-lived state tokens for in-flight OAuth handshakes
 - `summary_log` — which dates a daily summary was already sent for
 
@@ -159,14 +184,15 @@ Schema migrations live in the `upgrade_table` at the top of `gcal.py`.
 
 ## Config
 
-| Key                          | Default | Description                                                        |
-| ---------------------------- | ------- | ------------------------------------------------------------------ |
-| `oauth.client_id`            | `""`    | Google Cloud OAuth Client ID                                       |
-| `oauth.client_secret`        | `""`    | Google Cloud OAuth Client Secret                                   |
-| `default_notify_minutes`     | `5`     | Lead time used for new connections (overridable per-user)          |
-| `default_timezone`           | `"UTC"` | IANA timezone used for new connections                             |
-| `polling_interval_seconds`   | `60`    | How often the bot polls Google Calendar for upcoming events        |
-| `allowed_users`              | `[]`    | Allowlist of Matrix user IDs; empty = unrestricted                 |
+| Key                          | Default  | Description                                                        |
+| ---------------------------- | -------- | ------------------------------------------------------------------ |
+| `oauth.client_id`            | `""`     | Google Cloud OAuth Client ID                                       |
+| `oauth.client_secret`        | `""`     | Google Cloud OAuth Client Secret                                   |
+| `default_notify_minutes`     | `5`      | Lead time used for new connections (overridable per-user)          |
+| `default_timezone`           | `"UTC"`  | IANA timezone used for new connections                             |
+| `default_time_format`        | `"24h"`  | Default time-of-day format (`"12h"` or `"24h"`); per-user overridable |
+| `polling_interval_seconds`   | `60`     | How often the bot polls Google Calendar for upcoming events        |
+| `allowed_users`              | `[]`     | Allowlist of Matrix user IDs; empty = unrestricted                 |
 
 ## License
 
