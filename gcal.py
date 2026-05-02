@@ -25,7 +25,7 @@ import secrets
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone, date as ddate
-from typing import Type, Any
+from typing import Optional, Type, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
@@ -188,6 +188,15 @@ async def upgrade_v4(conn: Connection) -> None:
     )
 
 
+@upgrade_table.register(description="Per-user time format preference")
+async def upgrade_v5(conn: Connection) -> None:
+    # NULL = inherit `default_time_format` from instance config.
+    # Either '12h' or '24h' otherwise. Toggled via `!gcal time <12|24>`.
+    await conn.execute(
+        "ALTER TABLE accounts ADD COLUMN time_format TEXT"
+    )
+
+
 # --- Config ------------------------------------------------------------------
 
 
@@ -197,6 +206,7 @@ class Config(BaseProxyConfig):
         helper.copy("oauth.client_secret")
         helper.copy("default_notify_minutes")
         helper.copy("default_timezone")
+        helper.copy("default_time_format")
         helper.copy("polling_interval_seconds")
         helper.copy("allowed_users")
 
@@ -234,6 +244,26 @@ class GCalPlugin(Plugin):
     def _allowed(self, sender: str) -> bool:
         allowed = self.config["allowed_users"] or []
         return not allowed or sender in allowed
+
+    # --- Time format helpers ------------------------------------------------
+    #
+    # Resolve the user's configured time format (12h vs 24h), falling
+    # back to the instance-level default. Used by all date/time
+    # rendering so a single user setting flows through reminder cards,
+    # invite cards, agenda cards, and !gcal next/today/etc. listings.
+
+    def _resolve_time_format(self, user_tf: Optional[str]) -> str:
+        return (user_tf or self.config["default_time_format"] or "24h").lower()
+
+    def _time_strftime(self, user_tf: Optional[str]) -> str:
+        return "%I:%M %p" if self._resolve_time_format(user_tf) == "12h" else "%H:%M"
+
+    def _datetime_strftime(self, user_tf: Optional[str]) -> str:
+        return (
+            "%a %b %d, %I:%M %p %Z"
+            if self._resolve_time_format(user_tf) == "12h"
+            else "%a %b %d, %H:%M %Z"
+        )
 
     # --- Reply helpers -------------------------------------------------------
     #
@@ -362,6 +392,7 @@ class GCalPlugin(Plugin):
             "- `!gcal notify <minutes>` — set pre-meeting reminder lead time\n"
             "- `!gcal summary HH:MM` / `!gcal summary off` — daily agenda DM time\n"
             "- `!gcal tz <Area/City>` — set IANA timezone\n"
+            "- `!gcal time <12|24|default>` — set time-of-day format\n"
             "- `!gcal mute <invites|updates|cancellations|allday|reminders>` — toggle\n"
             "- `!gcal settings` — show your current settings (in DM)\n\n"
             "**RSVP:** react 👍 / 👎 / 🤔 to an event card to mark accepted / declined / tentative."
@@ -561,6 +592,40 @@ class GCalPlugin(Plugin):
             return
         await self._reply_md(evt, f"Timezone set to **{tz}**.")
 
+    @gcal.subcommand("time", help="Set time-of-day format: `12`, `24`, or `default`")
+    @command.argument("fmt", required=True)
+    async def cmd_time(self, evt: MessageEvent, fmt: str) -> None:
+        if not self._allowed(evt.sender):
+            return
+        norm = fmt.strip().lower().rstrip("h")
+        if norm in ("12", "12hr", "12hour"):
+            value = "12h"
+        elif norm in ("24", "24hr", "24hour"):
+            value = "24h"
+        elif norm in ("default", "reset", "clear"):
+            value = None  # fall back to instance default
+        else:
+            await self._reply_md(
+                evt,
+                "Format: `12`, `24`, or `default`. e.g. `!gcal time 12`",
+            )
+            return
+        r = await self.database.execute(
+            "UPDATE accounts SET time_format = $1 WHERE mxid = $2",
+            value, evt.sender,
+        )
+        if "UPDATE 0" in str(r):
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
+            return
+        if value is None:
+            default_tf = self.config["default_time_format"] or "24h"
+            await self._reply_md(
+                evt,
+                f"Time format reset to instance default (**{default_tf}**).",
+            )
+        else:
+            await self._reply_md(evt, f"Time format set to **{value}**.")
+
     @gcal.subcommand("mute", help="Toggle a mute category")
     @command.argument("category", required=True)
     async def cmd_mute(self, evt: MessageEvent, category: str) -> None:
@@ -596,7 +661,7 @@ class GCalPlugin(Plugin):
         if not self._allowed(evt.sender):
             return
         row = await self.database.fetchrow(
-            "SELECT notify_minutes, summary_time, tz, "
+            "SELECT notify_minutes, summary_time, tz, time_format, "
             "mute_invites, mute_updates, mute_cancellations, "
             "mute_allday, mute_reminders FROM accounts WHERE mxid = $1",
             evt.sender,
@@ -612,10 +677,13 @@ class GCalPlugin(Plugin):
             )
             if row[k]
         ]
+        default_tf = self.config["default_time_format"] or "24h"
+        time_fmt = row["time_format"] or f"{default_tf} (default)"
         body = (
             f"reminder    {row['notify_minutes']} min\n"
             f"summary     {row['summary_time'] or 'off'}\n"
             f"timezone    {row['tz']}\n"
+            f"time format {time_fmt}\n"
             f"muted       {', '.join(muted) or '(none)'}"
         )
         # User config is mildly sensitive (timezone reveals location;
@@ -803,7 +871,7 @@ class GCalPlugin(Plugin):
     async def _poll_once(self) -> None:
         users = await self.database.fetch(
             "SELECT mxid, primary_calendar, notify_minutes, summary_time, tz, "
-            "mute_invites, mute_updates, mute_cancellations, "
+            "time_format, mute_invites, mute_updates, mute_cancellations, "
             "mute_allday, mute_reminders FROM accounts"
         )
         now_utc = datetime.now(tz=timezone.utc)
@@ -877,7 +945,7 @@ class GCalPlugin(Plugin):
         room_id = await self._dm_room_for(mxid)
         if not room_id:
             return
-        body, html = self._render_event_card(ev, user["tz"])
+        body, html = self._render_event_card(ev, user["tz"], user["time_format"])
         content = TextMessageEventContent(
             msgtype=MessageType.NOTICE,
             format=Format.HTML,
@@ -938,7 +1006,7 @@ class GCalPlugin(Plugin):
         room_id = await self._dm_room_for(mxid)
         if not room_id:
             return
-        body, html = self._render_invite_card(ev, user["tz"])
+        body, html = self._render_invite_card(ev, user["tz"], user["time_format"])
         content = TextMessageEventContent(
             msgtype=MessageType.NOTICE,
             format=Format.HTML,
@@ -997,7 +1065,7 @@ class GCalPlugin(Plugin):
         room_id = await self._dm_room_for(mxid)
         if not room_id:
             return
-        plain, html = self._render_agenda(events, tz)
+        plain, html = self._render_agenda(events, tz, user["time_format"])
         content = TextMessageEventContent(
             msgtype=MessageType.NOTICE,
             format=Format.HTML,
@@ -1129,17 +1197,33 @@ class GCalPlugin(Plugin):
         self, evt: MessageEvent, events: list[dict],
         header: str, tz: ZoneInfo | None = None,
     ) -> None:
+        time_format: Optional[str] = None
         if tz is None:
             row = await self.database.fetchrow(
-                "SELECT tz FROM accounts WHERE mxid = $1", evt.sender,
+                "SELECT tz, time_format FROM accounts WHERE mxid = $1",
+                evt.sender,
             )
             tz = ZoneInfo(row["tz"]) if row and row["tz"] else timezone.utc
+            time_format = row["time_format"] if row else None
+        else:
+            row = await self.database.fetchrow(
+                "SELECT time_format FROM accounts WHERE mxid = $1", evt.sender,
+            )
+            time_format = row["time_format"] if row else None
+
+        # Lists use a more compact "Day HH:MM" rather than the full
+        # date string the cards use, so we build a custom strftime.
+        compact = (
+            "%a %I:%M %p"
+            if self._resolve_time_format(time_format) == "12h"
+            else "%a %H:%M"
+        )
 
         lines = [header]
         for ev in events:
             t = self._event_start(ev)
             t_str = (
-                t.astimezone(tz).strftime("%a %H:%M")
+                t.astimezone(tz).strftime(compact)
                 if t and "dateTime" in ev.get("start", {})
                 else "all day"
             )
@@ -1262,17 +1346,9 @@ class GCalPlugin(Plugin):
             return datetime.fromisoformat(s["date"]).replace(tzinfo=timezone.utc)
         return None
 
-    def _render_invite_card(self, ev: dict, tz_name: str) -> tuple[str, str]:
-        """Like `_render_event_card` but with an invite-received header.
-        Sent once per event when the user is in `needsAction` state."""
-        return self._render_card(
-            ev, tz_name,
-            head_emoji="📩",
-            head_label="You've been invited",
-            prompt="React 👍/👎/🤔 to RSVP",
-        )
-
-    def _render_agenda(self, events: list, tz: Any) -> tuple[str, str]:
+    def _render_agenda(
+        self, events: list, tz: Any, time_format: Optional[str] = None,
+    ) -> tuple[str, str]:
         """Daily-agenda card (plain, html). Mirrors the visual style of
         the reminder/invite cards: emoji header, indented body."""
         if not events:
@@ -1283,12 +1359,13 @@ class GCalPlugin(Plugin):
             )
             return plain, html
 
+        time_fmt = self._time_strftime(time_format)
         plain_lines = ["📅 Today's agenda"]
         html_parts = ["📅 <strong>Today's agenda</strong><br>"]
         for ev in events:
             t = self._event_start(ev)
             t_str = (
-                t.astimezone(tz).strftime("%H:%M")
+                t.astimezone(tz).strftime(time_fmt)
                 if t and "dateTime" in ev.get("start", {})
                 else "all day"
             )
@@ -1299,19 +1376,33 @@ class GCalPlugin(Plugin):
             )
         return "\n".join(plain_lines), "".join(html_parts)
 
-    def _render_event_card(self, ev: dict, tz_name: str) -> tuple[str, str]:
+    def _render_invite_card(
+        self, ev: dict, tz_name: str, time_format: Optional[str] = None,
+    ) -> tuple[str, str]:
+        """Like `_render_event_card` but with an invite-received header.
+        Sent once per event when the user is in `needsAction` state."""
+        return self._render_card(
+            ev, tz_name, time_format,
+            head_emoji="📩",
+            head_label="You've been invited",
+            prompt="React 👍/👎/🤔 to RSVP",
+        )
+
+    def _render_event_card(
+        self, ev: dict, tz_name: str, time_format: Optional[str] = None,
+    ) -> tuple[str, str]:
         """Return (plaintext, html) for an event reminder card.
 
         React 👍/👎/🤔 to RSVP."""
         return self._render_card(
-            ev, tz_name,
+            ev, tz_name, time_format,
             head_emoji="⏰",
             head_label=None,
             prompt="React 👍/👎/🤔 to RSVP",
         )
 
     def _render_card(
-        self, ev: dict, tz_name: str,
+        self, ev: dict, tz_name: str, time_format: Optional[str],
         head_emoji: str, head_label: str | None, prompt: str,
     ) -> tuple[str, str]:
         """Shared event-card renderer used by both reminders and invite
@@ -1325,7 +1416,7 @@ class GCalPlugin(Plugin):
             tz = timezone.utc
         start = self._event_start(ev)
         if start and "dateTime" in ev.get("start", {}):
-            when = start.astimezone(tz).strftime("%a %b %d, %H:%M %Z")
+            when = start.astimezone(tz).strftime(self._datetime_strftime(time_format))
         else:
             when = "all day"
         title = ev.get("summary", "(no title)")

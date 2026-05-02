@@ -16,6 +16,11 @@ default_notify_minutes: 5
 # for rendering daily summaries and parsing summary delivery times.
 default_timezone: "UTC"
 
+# Default time-of-day format for users that haven't set one explicitly.
+# Either "24h" (e.g. 13:45) or "12h" (e.g. 1:45 PM). Each user can
+# override with `!gcal time <12|24>`.
+default_time_format: "24h"
+
 # How often the background loop polls Google Calendar for upcoming
 # events, in seconds. 60s is a reasonable default; lower hits API quota
 # harder, higher means notifications can fire up to this much late.

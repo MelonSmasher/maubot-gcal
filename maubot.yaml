@@ -1,6 +1,6 @@
 maubot: 0.4.0
 id: com.melonsmasher.gcal
-version: 0.1.1
+version: 0.1.2
 license: MIT
 # tzdata is vendored into the .mbp by build.sh so we don't need
 # system tzdata in the container. Python's zoneinfo falls back to
