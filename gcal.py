@@ -39,6 +39,7 @@ from mautrix.types import (
     TextMessageEventContent,
     UserID,
 )
+from mautrix.util import markdown
 from mautrix.util.async_db import Connection, UpgradeTable
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 from maubot import MessageEvent, Plugin
@@ -61,6 +62,28 @@ RSVP_REACTIONS = {
     "👍": "accepted",
     "👎": "declined",
     "🤔": "tentative",
+}
+
+# Strips chars that vary between platforms but don't change which emoji
+# is meant. Matrix's m.reaction key field is whatever the client sent,
+# so we get unpredictable variants:
+#   - U+FE0F: emoji-presentation variation selector (macOS, iOS append it)
+#   - U+FE0E: text-presentation variation selector
+#   - U+1F3FB..U+1F3FF: skin-tone modifiers (👍🏽 -> "thumbs up" still)
+# We normalize both incoming reactions and the dict keys to bare base
+# codepoints before comparing so any client variant matches.
+import re as _re
+EMOJI_VARIATIONS = _re.compile(
+    "[︎️\U0001F3FB-\U0001F3FF]"
+)
+
+
+def _normalize_emoji(s: str) -> str:
+    return EMOJI_VARIATIONS.sub("", s).strip()
+
+
+RSVP_REACTIONS_NORMALIZED = {
+    _normalize_emoji(k): v for k, v in RSVP_REACTIONS.items()
 }
 
 
@@ -144,6 +167,27 @@ async def upgrade_v3(conn: Connection) -> None:
     await conn.execute("ALTER TABLE accounts ADD COLUMN dm_room_id TEXT")
 
 
+@upgrade_table.register(description="Track new-invite notifications")
+async def upgrade_v4(conn: Connection) -> None:
+    # Separate from `notified` (which dedups reminder cards) so that an
+    # invite-received card and a later reminder card for the same
+    # event don't dedup against each other -- different lifecycles,
+    # different tables, both feed into the same reaction handler.
+    await conn.execute(
+        """
+        CREATE TABLE notified_invites (
+            mxid              TEXT NOT NULL,
+            event_id          TEXT NOT NULL,
+            calendar_id       TEXT NOT NULL,
+            notified_at       TIMESTAMP WITH TIME ZONE NOT NULL,
+            matrix_event_id   TEXT,
+            matrix_room_id    TEXT,
+            PRIMARY KEY (mxid, event_id)
+        )
+        """
+    )
+
+
 # --- Config ------------------------------------------------------------------
 
 
@@ -191,6 +235,46 @@ class GCalPlugin(Plugin):
         allowed = self.config["allowed_users"] or []
         return not allowed or sender in allowed
 
+    # --- Reply helpers -------------------------------------------------------
+    #
+    # Element X (and basically every modern Matrix client) only renders
+    # the `formatted_body` HTML, never the plain `body` -- so a reply
+    # of "**bold**" shows literal asterisks. We render the markdown to
+    # HTML once and pass both forms.
+
+    @staticmethod
+    def _md_to_html(body: str) -> str:
+        # mautrix's renderer wraps single-line bodies in <p>...</p>;
+        # strip that since most replies are single-paragraph and the
+        # extra whitespace looks awkward in DM clients.
+        html = markdown.render(body).strip()
+        if html.startswith("<p>") and html.endswith("</p>") and html.count("<p>") == 1:
+            html = html[3:-4]
+        return html
+
+    async def _reply_md(self, evt: MessageEvent, body: str) -> None:
+        # MaubotMessageEvent.reply() in this version doesn't accept an
+        # `html=` kwarg, so we build a full TextMessageEventContent.
+        # Using NOTICE matches the convention for bot-generated text
+        # (clients render it with reduced visual weight in some themes,
+        # and it suppresses notifications in shared rooms).
+        content = TextMessageEventContent(
+            msgtype=MessageType.NOTICE,
+            format=Format.HTML,
+            body=body,
+            formatted_body=self._md_to_html(body),
+        )
+        await evt.reply(content)
+
+    async def _reply_md_in(self, room_id: RoomID, body: str) -> None:
+        content = TextMessageEventContent(
+            msgtype=MessageType.NOTICE,
+            format=Format.HTML,
+            body=body,
+            formatted_body=self._md_to_html(body),
+        )
+        await self.client.send_message(room_id, content)
+
     async def _is_dm(self, evt: MessageEvent) -> bool:
         """True iff `evt` was sent in a 1:1 between the bot and the sender.
 
@@ -218,12 +302,21 @@ class GCalPlugin(Plugin):
         This mirrors Slack's GCal-app convention: calendar data never
         lands in a multi-user channel transcript. Matrix has no
         ephemeral message primitive, so DM redirection is the closest
-        analog."""
+        analog.
+
+        Rendering: if caller provides `html`, use it verbatim. Otherwise
+        render `body` as markdown to HTML so e.g. **bold** and `code`
+        render as expected in Element X (which doesn't auto-render
+        markdown from plain `body`)."""
+        rendered_html = html if html is not None else self._md_to_html(body)
+        content = TextMessageEventContent(
+            msgtype=MessageType.NOTICE,
+            format=Format.HTML,
+            body=body,
+            formatted_body=rendered_html,
+        )
         if await self._is_dm(evt):
-            if html is not None:
-                await evt.reply(body, html=html)
-            else:
-                await evt.reply(body)
+            await evt.reply(content)
             return
         dm_room = await self._dm_room_for(evt.sender)
         if not dm_room:
@@ -232,16 +325,7 @@ class GCalPlugin(Plugin):
                 "first, then re-run the command."
             )
             return
-        if html is not None:
-            content = TextMessageEventContent(
-                msgtype=MessageType.NOTICE,
-                format=Format.HTML,
-                body=body,
-                formatted_body=html,
-            )
-            await self.client.send_message(dm_room, content)
-        else:
-            await self.client.send_notice(dm_room, body)
+        await self.client.send_message(dm_room, content)
         # Brief in-room ack so the user knows the command landed.
         await evt.reply("📬 Sent to your DM.")
 
@@ -260,33 +344,35 @@ class GCalPlugin(Plugin):
 
     @command.new("gcal", help="Google Calendar integration. Try `!gcal help`.")
     async def gcal(self, evt: MessageEvent) -> None:
-        await evt.reply(
-            "Usage: `!gcal <subcommand>`\n\n"
+        await self._reply_md(
+            evt,
+            "**Usage:** `!gcal <subcommand>`\n\n"
             "Calendar data (schedule listings, settings) is always routed to "
             "your DM with the bot — never posted into shared rooms — even "
             "when you invoke the command from a channel.\n\n"
-            "Connection:\n"
+            "**Connection**\n"
             "- `!gcal setup` — show the OAuth callback URL to register in Google Cloud Console (admin)\n"
             "- `!gcal connect` — link your Google Calendar (DM-only)\n"
             "- `!gcal disconnect` — unlink + revoke\n\n"
-            "Schedule (replies in DM):\n"
+            "**Schedule** (replies in DM)\n"
             "- `!gcal next [N]` — your next N events (default 1)\n"
             "- `!gcal today` / `!gcal tomorrow` — that day's events\n"
             "- `!gcal date YYYY-MM-DD` — events on a specific day\n\n"
-            "Settings:\n"
+            "**Settings**\n"
             "- `!gcal notify <minutes>` — set pre-meeting reminder lead time\n"
             "- `!gcal summary HH:MM` / `!gcal summary off` — daily agenda DM time\n"
             "- `!gcal tz <Area/City>` — set IANA timezone\n"
             "- `!gcal mute <invites|updates|cancellations|allday|reminders>` — toggle\n"
             "- `!gcal settings` — show your current settings (in DM)\n\n"
-            "RSVP: react 👍 / 👎 / 🤔 to an event card to mark accepted / declined / tentative."
+            "**RSVP:** react 👍 / 👎 / 🤔 to an event card to mark accepted / declined / tentative."
         )
 
     @gcal.subcommand("setup", help="Show the OAuth redirect URI to paste into Google Cloud Console")
     async def cmd_setup(self, evt: MessageEvent) -> None:
         if not self._allowed(evt.sender):
             return
-        await evt.reply(
+        await self._reply_md(
+            evt,
             "**OAuth setup**\n\n"
             "1. Create an OAuth 2.0 Client in Google Cloud Console "
             "(Application type: Web application).\n"
@@ -306,14 +392,15 @@ class GCalPlugin(Plugin):
         # Matrix ID. Posting that URL in a multi-user room lets anyone
         # else in the room hijack the bind.
         if not await self._is_dm(evt):
-            await evt.reply(
+            await self._reply_md(
+                evt,
                 "`!gcal connect` only works in a direct message with the bot. "
                 "Open a DM with me and try again — the connect URL contains a "
                 "one-time secret that shouldn't be visible to other users."
             )
             return
         if not self.config["oauth.client_id"] or not self.config["oauth.client_secret"]:
-            await evt.reply("OAuth isn't configured yet. Ask an admin to run `!gcal setup`.")
+            await self._reply_md(evt, "OAuth isn't configured yet. Ask an admin to run `!gcal setup`.")
             return
 
         # Generate a one-time state and stash it. State is what tells the
@@ -340,9 +427,10 @@ class GCalPlugin(Plugin):
             "state": state,
         }
         url = f"{GOOGLE_AUTH_URL}?{urllib.parse.urlencode(params)}"
-        await evt.reply(
-            f"Click here to connect your Google Calendar (open in a browser "
-            f"on the same network as the bot):\n\n{url}\n\n"
+        await self._reply_md(
+            evt,
+            f"[**Click here to connect your Google Calendar**]({url})\n\n"
+            f"_Open in a browser on the same network as the bot._ "
             f"This link is valid for 15 minutes."
         )
 
@@ -354,7 +442,7 @@ class GCalPlugin(Plugin):
             "SELECT refresh_token FROM accounts WHERE mxid = $1", evt.sender,
         )
         if not row:
-            await evt.reply("You're not currently connected.")
+            await self._reply_md(evt, "You're not currently connected.")
             return
         # Best-effort revoke at Google's side. If it fails (e.g. token
         # already revoked from Google's UI), we still drop the local row.
@@ -368,8 +456,9 @@ class GCalPlugin(Plugin):
             self.log.warning("Revoke at Google failed; dropping local row anyway.")
         await self.database.execute("DELETE FROM accounts WHERE mxid = $1", evt.sender)
         await self.database.execute("DELETE FROM notified WHERE mxid = $1", evt.sender)
+        await self.database.execute("DELETE FROM notified_invites WHERE mxid = $1", evt.sender)
         await self.database.execute("DELETE FROM summary_log WHERE mxid = $1", evt.sender)
-        await evt.reply("Disconnected and revoked.")
+        await self._reply_md(evt, "Disconnected and revoked.")
 
     @gcal.subcommand("next", help="Your next event(s) (replies in DM)")
     @command.argument("count", required=False)
@@ -384,7 +473,7 @@ class GCalPlugin(Plugin):
             max_results=n,
         )
         if events is None:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         if not events:
             await self._reply_private(evt, "No upcoming events in the next 14 days.")
@@ -407,7 +496,7 @@ class GCalPlugin(Plugin):
         try:
             target = datetime.strptime(ymd, "%Y-%m-%d").date()
         except ValueError:
-            await evt.reply("Date format: `YYYY-MM-DD` (e.g. `!gcal date 2026-05-15`).")
+            await self._reply_md(evt, "Date format: `YYYY-MM-DD` (e.g. `!gcal date 2026-05-15`).")
             return
         await self._cmd_day_for(evt, target, label=ymd)
 
@@ -417,16 +506,16 @@ class GCalPlugin(Plugin):
         if not self._allowed(evt.sender):
             return
         if not minutes.isdigit() or not (0 <= int(minutes) <= 1440):
-            await evt.reply("Minutes must be 0-1440. (0 = disable reminders.)")
+            await self._reply_md(evt, "Minutes must be 0-1440. (`0` = disable reminders.)")
             return
         r = await self.database.execute(
             "UPDATE accounts SET notify_minutes = $1 WHERE mxid = $2",
             int(minutes), evt.sender,
         )
         if "UPDATE 0" in str(r):
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
-        await evt.reply(f"Reminder lead time set to **{minutes}** minute(s).")
+        await self._reply_md(evt, f"Reminder lead time set to **{minutes}** minute(s).")
 
     @gcal.subcommand("summary", help="Set daily agenda time (HH:MM) or `off`")
     @command.argument("when", required=True)
@@ -440,16 +529,17 @@ class GCalPlugin(Plugin):
                 datetime.strptime(when, "%H:%M")
                 value = when
             except ValueError:
-                await evt.reply("Format: `HH:MM` (24h) or `off`. e.g. `!gcal summary 08:30`")
+                await self._reply_md(evt, "Format: `HH:MM` (24h) or `off`. e.g. `!gcal summary 08:30`")
                 return
         r = await self.database.execute(
             "UPDATE accounts SET summary_time = $1 WHERE mxid = $2",
             value, evt.sender,
         )
         if "UPDATE 0" in str(r):
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
-        await evt.reply(
+        await self._reply_md(
+            evt,
             f"Daily summary {'disabled' if value is None else f'set to **{value}** (your timezone)'}."
         )
 
@@ -461,15 +551,15 @@ class GCalPlugin(Plugin):
         try:
             ZoneInfo(tz)
         except ZoneInfoNotFoundError:
-            await evt.reply(f"Unknown timezone `{tz}`. Use IANA names like `America/New_York`.")
+            await self._reply_md(evt, f"Unknown timezone `{tz}`. Use IANA names like `America/New_York`.")
             return
         r = await self.database.execute(
             "UPDATE accounts SET tz = $1 WHERE mxid = $2", tz, evt.sender,
         )
         if "UPDATE 0" in str(r):
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
-        await evt.reply(f"Timezone set to **{tz}**.")
+        await self._reply_md(evt, f"Timezone set to **{tz}**.")
 
     @gcal.subcommand("mute", help="Toggle a mute category")
     @command.argument("category", required=True)
@@ -484,7 +574,8 @@ class GCalPlugin(Plugin):
             "reminders": "mute_reminders",
         }.get(category.lower())
         if not col:
-            await evt.reply(
+            await self._reply_md(
+                evt,
                 "Categories: `invites`, `updates`, `cancellations`, `allday`, `reminders`."
             )
             return
@@ -492,13 +583,13 @@ class GCalPlugin(Plugin):
             f"SELECT {col} FROM accounts WHERE mxid = $1", evt.sender,
         )
         if not row:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         new_val = not row[col]
         await self.database.execute(
             f"UPDATE accounts SET {col} = $1 WHERE mxid = $2", new_val, evt.sender,
         )
-        await evt.reply(f"`{category}` is now {'muted' if new_val else 'unmuted'}.")
+        await self._reply_md(evt, f"`{category}` is now {'muted' if new_val else 'unmuted'}.")
 
     @gcal.subcommand("settings", help="Show your current settings")
     async def cmd_settings(self, evt: MessageEvent) -> None:
@@ -511,7 +602,7 @@ class GCalPlugin(Plugin):
             evt.sender,
         )
         if not row:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         muted = [
             k.removeprefix("mute_")
@@ -616,10 +707,10 @@ class GCalPlugin(Plugin):
         try:
             target_room = dm_room_id or await self._dm_room_for(mxid)
             if target_room:
-                await self.client.send_notice(
+                await self._reply_md_in(
                     target_room,
-                    f"Connected to Google Calendar. Reminder default is "
-                    f"{self.config['default_notify_minutes']} min before. "
+                    f"✅ Connected to Google Calendar. Reminder default is "
+                    f"**{self.config['default_notify_minutes']}** min before. "
                     f"Use `!gcal settings` to see/change.",
                 )
         except Exception:
@@ -635,34 +726,65 @@ class GCalPlugin(Plugin):
 
     @event.on(EventType.REACTION)
     async def on_reaction(self, evt: ReactionEvent) -> None:
+        # TEMP DEBUG -- remove once RSVP-via-reaction is verified.
+        self.log.info(
+            "on_reaction fired: sender=%s room=%s",
+            evt.sender, evt.room_id,
+        )
         # Only react to RSVP emoji.
         rel = evt.content.relates_to
         if not rel or not rel.event_id:
+            self.log.info("on_reaction: no relates_to/event_id, ignoring")
             return
-        emoji = (rel.key or "").strip()
-        if emoji not in RSVP_REACTIONS:
+        # Normalize -- different clients append variation selectors or
+        # skin-tone modifiers to the same logical emoji. macOS sends
+        # 👍 as U+1F44D U+FE0F; iOS/Android may add U+1F3FB..U+1F3FF.
+        # We strip those before looking up the response type.
+        emoji = _normalize_emoji(rel.key or "")
+        response = RSVP_REACTIONS_NORMALIZED.get(emoji)
+        if response is None:
+            self.log.info(
+                "on_reaction: emoji %r (raw %r) not in RSVP set, ignoring",
+                emoji, rel.key,
+            )
             return
         if not self._allowed(evt.sender):
+            self.log.info("on_reaction: sender %s not allowed", evt.sender)
             return
 
+        # Reactions can land on either a reminder card (`notified`) or
+        # an invite-received card (`notified_invites`). Try both; the
+        # first match wins. UNION ALL avoids the dedup overhead since
+        # the two tables have disjoint matrix_event_ids in practice.
         row = await self.database.fetchrow(
-            "SELECT event_id, calendar_id FROM notified "
-            "WHERE matrix_event_id = $1 AND mxid = $2",
+            """
+            SELECT event_id, calendar_id FROM notified
+              WHERE matrix_event_id = $1 AND mxid = $2
+            UNION ALL
+            SELECT event_id, calendar_id FROM notified_invites
+              WHERE matrix_event_id = $1 AND mxid = $2
+            LIMIT 1
+            """,
             rel.event_id, evt.sender,
         )
         if not row:
+            self.log.info(
+                "on_reaction: no matching row for matrix_event_id=%s mxid=%s",
+                rel.event_id, evt.sender,
+            )
             return  # not one of our cards, or not the recipient
+        self.log.info(
+            "on_reaction: matched event_id=%s, patching RSVP=%s",
+            row["event_id"], response,
+        )
 
         try:
             await self._patch_rsvp(
-                evt.sender, row["calendar_id"], row["event_id"],
-                RSVP_REACTIONS[emoji],
+                evt.sender, row["calendar_id"], row["event_id"], response,
             )
         except Exception as e:
             self.log.exception("RSVP patch failed")
-            await self.client.send_notice(
-                evt.room_id, f"RSVP failed: `{e}`",
-            )
+            await self._reply_md_in(evt.room_id, f"⚠️ RSVP failed: `{e}`")
 
     # --- Background polling --------------------------------------------------
 
@@ -693,6 +815,13 @@ class GCalPlugin(Plugin):
 
     async def _poll_user(self, user: Any, now_utc: datetime) -> None:
         mxid = user["mxid"]
+
+        # New-invite notifications: fired once per event when the user
+        # has `responseStatus == needsAction`. Independent of reminder
+        # lead time so users see invites as soon as they arrive.
+        if not user["mute_invites"]:
+            await self._poll_invites(user, now_utc)
+
         lead = int(user["notify_minutes"])
         if user["mute_reminders"] or lead == 0:
             # Reminders muted entirely; skip the upcoming-event scan.
@@ -773,6 +902,64 @@ class GCalPlugin(Plugin):
             str(sent_id), str(room_id),
         )
 
+    # --- Invite notifications -----------------------------------------------
+
+    async def _poll_invites(self, user: Any, now_utc: datetime) -> None:
+        """Scan the next 30 days of events for ones the user has been
+        invited to but hasn't responded to. Fire one card per event,
+        deduped via `notified_invites`."""
+        mxid = user["mxid"]
+        # 30-day forward window catches the typical invite-creation horizon
+        # without scanning the user's full calendar each minute.
+        window = timedelta(days=30)
+        events = await self._fetch_events(
+            mxid, time_min=now_utc, time_max=now_utc + window, max_results=100,
+        ) or []
+        for ev in events:
+            self_attendee = next(
+                (a for a in ev.get("attendees", []) if a.get("self")),
+                None,
+            )
+            if not self_attendee:
+                continue
+            if self_attendee.get("responseStatus") != "needsAction":
+                continue
+            if user["mute_cancellations"] and ev.get("status") == "cancelled":
+                continue
+            already = await self.database.fetchrow(
+                "SELECT 1 FROM notified_invites WHERE mxid = $1 AND event_id = $2",
+                mxid, ev["id"],
+            )
+            if already:
+                continue
+            await self._send_invite_card(mxid, ev, user)
+
+    async def _send_invite_card(self, mxid: str, ev: dict, user: Any) -> None:
+        room_id = await self._dm_room_for(mxid)
+        if not room_id:
+            return
+        body, html = self._render_invite_card(ev, user["tz"])
+        content = TextMessageEventContent(
+            msgtype=MessageType.NOTICE,
+            format=Format.HTML,
+            body=body,
+            formatted_body=html,
+        )
+        sent_id = await self.client.send_message(room_id, content)
+        await self.database.execute(
+            """
+            INSERT INTO notified_invites
+                (mxid, event_id, calendar_id, notified_at,
+                 matrix_event_id, matrix_room_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (mxid, event_id) DO NOTHING
+            """,
+            mxid, ev["id"],
+            ev.get("organizer", {}).get("email") or user["primary_calendar"],
+            datetime.now(tz=timezone.utc),
+            str(sent_id), str(room_id),
+        )
+
     async def _maybe_send_daily_summary(
         self, mxid: str, user: Any, now_utc: datetime,
     ) -> None:
@@ -810,26 +997,14 @@ class GCalPlugin(Plugin):
         room_id = await self._dm_room_for(mxid)
         if not room_id:
             return
-        if not events:
-            await self.client.send_notice(room_id, "**Today's agenda**\n_No events._")
-        else:
-            lines = []
-            for ev in events:
-                t = self._event_start(ev)
-                t_str = (
-                    t.astimezone(tz).strftime("%H:%M")
-                    if t and "dateTime" in ev.get("start", {})
-                    else "all day"
-                )
-                lines.append(f"- {t_str}  {ev.get('summary', '(no title)')}")
-            body = "**Today's agenda**\n" + "\n".join(lines)
-            content = TextMessageEventContent(
-                msgtype=MessageType.NOTICE,
-                format=Format.HTML,
-                body=body,
-                formatted_body=body.replace("\n", "<br>"),
-            )
-            await self.client.send_message(room_id, content)
+        plain, html = self._render_agenda(events, tz)
+        content = TextMessageEventContent(
+            msgtype=MessageType.NOTICE,
+            format=Format.HTML,
+            body=plain,
+            formatted_body=html,
+        )
+        await self.client.send_message(room_id, content)
 
         await self.database.execute(
             "INSERT INTO summary_log (mxid, sent_for_date) VALUES ($1, $2) "
@@ -918,7 +1093,7 @@ class GCalPlugin(Plugin):
             "SELECT tz FROM accounts WHERE mxid = $1", evt.sender,
         )
         if not row:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         tz = ZoneInfo(row["tz"]) if row["tz"] else timezone.utc
         target = datetime.now(tz=tz).date() + timedelta(days=days_offset)
@@ -929,7 +1104,7 @@ class GCalPlugin(Plugin):
             "SELECT tz FROM accounts WHERE mxid = $1", evt.sender,
         )
         if not row:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         tz = ZoneInfo(row["tz"]) if row["tz"] else timezone.utc
         day_start = datetime.combine(target, datetime.min.time(), tzinfo=tz)
@@ -941,7 +1116,7 @@ class GCalPlugin(Plugin):
             max_results=50,
         )
         if events is None:
-            await evt.reply("You're not connected. Try `!gcal connect`.")
+            await self._reply_md(evt, "You're not connected. Try `!gcal connect`.")
             return
         if not events:
             await self._reply_private(evt, f"No events {label}.")
@@ -1087,10 +1262,63 @@ class GCalPlugin(Plugin):
             return datetime.fromisoformat(s["date"]).replace(tzinfo=timezone.utc)
         return None
 
+    def _render_invite_card(self, ev: dict, tz_name: str) -> tuple[str, str]:
+        """Like `_render_event_card` but with an invite-received header.
+        Sent once per event when the user is in `needsAction` state."""
+        return self._render_card(
+            ev, tz_name,
+            head_emoji="📩",
+            head_label="You've been invited",
+            prompt="React 👍/👎/🤔 to RSVP",
+        )
+
+    def _render_agenda(self, events: list, tz: Any) -> tuple[str, str]:
+        """Daily-agenda card (plain, html). Mirrors the visual style of
+        the reminder/invite cards: emoji header, indented body."""
+        if not events:
+            plain = "📅 Today's agenda\n  No events."
+            html = (
+                "📅 <strong>Today's agenda</strong><br>"
+                "&nbsp;&nbsp;<em>No events.</em>"
+            )
+            return plain, html
+
+        plain_lines = ["📅 Today's agenda"]
+        html_parts = ["📅 <strong>Today's agenda</strong><br>"]
+        for ev in events:
+            t = self._event_start(ev)
+            t_str = (
+                t.astimezone(tz).strftime("%H:%M")
+                if t and "dateTime" in ev.get("start", {})
+                else "all day"
+            )
+            title = ev.get("summary", "(no title)")
+            plain_lines.append(f"  • {t_str}  {title}")
+            html_parts.append(
+                f"&nbsp;&nbsp;• <code>{_h(t_str)}</code> &nbsp;{_h(title)}<br>"
+            )
+        return "\n".join(plain_lines), "".join(html_parts)
+
     def _render_event_card(self, ev: dict, tz_name: str) -> tuple[str, str]:
         """Return (plaintext, html) for an event reminder card.
 
         React 👍/👎/🤔 to RSVP."""
+        return self._render_card(
+            ev, tz_name,
+            head_emoji="⏰",
+            head_label=None,
+            prompt="React 👍/👎/🤔 to RSVP",
+        )
+
+    def _render_card(
+        self, ev: dict, tz_name: str,
+        head_emoji: str, head_label: str | None, prompt: str,
+    ) -> tuple[str, str]:
+        """Shared event-card renderer used by both reminders and invite
+        notifications. `head_emoji` is the leading icon and `head_label`
+        an optional sub-line describing the card's purpose (e.g.
+        "You've been invited"); reminders pass None to keep the layout
+        compact since the alarm-clock emoji already conveys it."""
         try:
             tz = ZoneInfo(tz_name)
         except ZoneInfoNotFoundError:
@@ -1111,20 +1339,27 @@ class GCalPlugin(Plugin):
         if len(attendees) > 6:
             attendee_str += f", +{len(attendees) - 6} more"
 
-        plain_lines = [f"⏰ {title}", f"  {when}"]
+        plain_lines = [f"{head_emoji} {title}"]
+        if head_label:
+            plain_lines.append(f"  ({head_label})")
+        plain_lines.append(f"  {when}")
         if location:
             plain_lines.append(f"  📍 {location}")
         if join_url:
             plain_lines.append(f"  🔗 {join_url}")
         if attendee_str:
             plain_lines.append(f"  👥 {attendee_str}")
-        plain_lines.append("  React 👍/👎/🤔 to RSVP")
+        plain_lines.append(f"  {prompt}")
         plain = "\n".join(plain_lines)
 
         html_parts = [
-            f"⏰ <strong>{_h(title)}</strong><br>",
-            f"&nbsp;&nbsp;{_h(when)}<br>",
+            f"{head_emoji} <strong>{_h(title)}</strong><br>",
         ]
+        if head_label:
+            html_parts.append(
+                f"&nbsp;&nbsp;<em>{_h(head_label)}</em><br>"
+            )
+        html_parts.append(f"&nbsp;&nbsp;{_h(when)}<br>")
         if location:
             html_parts.append(f"&nbsp;&nbsp;📍 {_h(location)}<br>")
         if join_url:
@@ -1134,7 +1369,7 @@ class GCalPlugin(Plugin):
         if attendee_str:
             html_parts.append(f"&nbsp;&nbsp;👥 {_h(attendee_str)}<br>")
         html_parts.append(
-            "<em>&nbsp;&nbsp;React 👍/👎/🤔 to RSVP</em>"
+            f"<em>&nbsp;&nbsp;{_h(prompt)}</em>"
         )
         return plain, "".join(html_parts)
 
